@@ -102,17 +102,15 @@ defmodule ExDNA.Detection.Detector do
     end
   end
 
+  # Fingerprinting runs in the calling process. Each fragment keeps its subtree
+  # of the file's AST, so nested fragments share memory; sending them back from
+  # a task copies every fragment's subtree separately and multiplies the memory
+  # (about 7x on a 1100-file project, several gigabytes under Credo).
   defp fingerprint_pairs(pairs, config) do
-    pairs
-    |> Task.async_stream(
-      fn
-        {file, ast} -> Pipeline.fingerprint_ast(ast, file, config)
-        {file, ast, source} -> Pipeline.fingerprint_ast(ast, file, config, source)
-      end,
-      max_concurrency: System.schedulers_online(),
-      ordered: false
-    )
-    |> Enum.flat_map(fn {:ok, frags} -> frags end)
+    Enum.flat_map(pairs, fn
+      {file, ast} -> Pipeline.fingerprint_ast(ast, file, config)
+      {file, ast, source} -> Pipeline.fingerprint_ast(ast, file, config, source)
+    end)
   end
 
   defp ast_map(file_ast_pairs) do
