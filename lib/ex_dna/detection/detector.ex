@@ -98,8 +98,14 @@ defmodule ExDNA.Detection.Detector do
   end
 
   # Every file is fingerprinted once for Type-I (names and literals kept) and
-  # once for Type-II (variables normalized). Both passes share one task and one
-  # prepared AST so suppression stripping and clause grouping run a single time.
+  # once for Type-II (variables normalized). Both passes share one prepared AST
+  # so suppression stripping and clause grouping run a single time.
+  #
+  # Fingerprinting runs in the calling process, not in tasks. Each fragment
+  # keeps its subtree of the file's AST, so nested fragments share memory;
+  # sending them back from a task copies every fragment's subtree separately
+  # and multiplies the memory (about 7x on an 1100-file project, several
+  # gigabytes under Credo). Failures are still caught per file by `guarded/2`.
   defp fingerprint_pairs(pairs, config) do
     type_i_config = fingerprint_config(config, literal_mode: :keep, normalize_variables: false)
 
@@ -110,7 +116,9 @@ defmodule ExDNA.Detection.Detector do
       )
 
     pairs
-    |> isolated_stream(&fingerprint_pair(&1, type_i_config, type_ii_config))
+    |> Stream.map(
+      &guarded(fn pair -> fingerprint_pair(pair, type_i_config, type_ii_config) end, &1)
+    )
     |> Enum.reduce({[], []}, fn
       {:ok, {type_i, type_ii}}, {acc_i, acc_ii} ->
         {type_i ++ acc_i, type_ii ++ acc_ii}
