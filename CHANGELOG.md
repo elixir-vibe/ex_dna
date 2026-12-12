@@ -1,36 +1,47 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 - 2026-12-12
+
+### Added
+
+- **`on_error` option** — a crash while analyzing one file no longer takes down
+  the run. By default (`on_error: :warn`) ExDNA prints a warning naming the
+  file, skips it and finishes; `on_error: :raise` fails the run with
+  `ExDNA.Detection.AnalysisError` instead. The Credo check accepts it as a
+  param (#15).
+- **Credo result cache** — the Credo check accepts `cache: true` (and
+  `cache_path`) to reuse the previous clone result while no analyzed source
+  changed, instead of fingerprinting every file on each `mix credo` run.
+  Filesystem and Credo runs over the same sources share the cache (#13, by
+  Andreas Ronge).
 
 ### Fixed
 
-- **Credo runs no longer abort under load** — per-file parsing and
-  fingerprinting ran under `Task.async_stream`'s default 5 s wall-clock budget,
-  so a saturated machine (e.g. `mix credo` running its own checks in parallel)
-  could exit the whole run with `Task.Supervised.stream(5000) ... time out`.
-  Both streams are now unbounded; `parse_timeout` remains the single budget for
-  parsing and its graceful skip is reachable again (#14).
-- **Per-file crash isolation** — each file is analyzed in an unlinked task.
-  A crash in one file is reported for that file and, by default, skipped with
-  a warning (`on_error: :warn`); `on_error: :raise` fails the run with
-  `ExDNA.Detection.AnalysisError` naming the file.
-
+- **Credo runs no longer abort under load** — parsing and fingerprinting ran
+  under `Task.async_stream`'s default 5 s budget, so on a busy machine (for
+  example `mix credo` running its own checks in parallel) the whole run could
+  exit with `Task.Supervised.stream(5000) ... time out`. Neither stage has a
+  wall-clock limit now; `parse_timeout` is the only budget for parsing, and its
+  graceful skip works again (#14, #15).
 - **Incremental compiler registration** — `compilers: Mix.compilers() ++
-  [:ex_dna]` now resolves the documented `compile.ex_dna` task.
-- **Cache invalidation** — source digests detect same-timestamp edits, additions,
-  and removals, while all output-shaping detection options invalidate results.
+  [:ex_dna]` now finds the documented `compile.ex_dna` task (#13).
+- **Cache invalidation** — source digests detect edits within the same
+  timestamp, added files and removed files, and every option that changes the
+  output invalidates cached results (#13).
 
 ### Performance
 
-- **Complete-result cache** — unchanged compiler and opt-in CLI runs reuse the
-  prior clone groups without global detection or a large fragment-cache rewrite.
-- **Credo result cache** — the Credo check accepts `cache: true` (and
-  `cache_path`) to reuse the prior clone result while no analyzed source
-  changed, instead of re-fingerprinting every file on each `mix credo` run.
-  Filesystem and Credo runs over the same sources validate the same entry.
-- **Single fingerprint pass** — Type-I and Type-II fragments for a file are
-  produced by one task from one prepared AST, halving task overhead and
-  running suppression stripping and clause grouping once per file.
+- **Several times less memory** — files are fingerprinted in the calling
+  process, so fragments share their subtrees of the file's AST instead of each
+  being copied back from a task. On an 1100-file project, peak memory under
+  `mix credo --strict` dropped from 3.1 GiB to 0.95 GiB and `mix ex_dna` from
+  4.6 GiB to 0.83 GiB, and both got faster (#17, by Franciszek Madej).
+- **Complete-result cache** — unchanged compiler runs and opt-in CLI runs reuse
+  the previous clone groups instead of running detection again and rewriting
+  the fragment cache (#13).
+- **Single fingerprint pass** — Type-I and Type-II fragments for a file come
+  from one prepared AST, so suppression stripping and clause grouping run once
+  per file.
 
 ## 1.5.4
 
