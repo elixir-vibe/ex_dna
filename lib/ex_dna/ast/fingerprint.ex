@@ -5,9 +5,9 @@ defmodule ExDNA.AST.Fingerprint do
   Every subtree whose *mass* (node count) meets the threshold is hashed.
   Two normalized ASTs with the same hash are structurally identical clones.
 
-  Each fragment also carries a set of lightweight sub-hashes from its child
-  subtrees, computed during the same walk, for efficient Jaccard-based
-  fuzzy candidate pruning in `ExDNA.Detection.Fuzzy`.
+  Fragments can also carry ASTs and lightweight child sub-hashes for
+  Jaccard-based fuzzy candidate pruning in `ExDNA.Detection.Fuzzy`.
+  Exact detection disables these payloads and keeps only recovery metadata.
 
   Sliding windows over sibling sequences in module bodies are fingerprinted
   to catch clones that span multiple adjacent statements.
@@ -17,12 +17,14 @@ defmodule ExDNA.AST.Fingerprint do
 
   @type hash :: binary()
   @type fragment :: %{
+          optional(:ast) => Macro.t(),
+          optional(:sub_hashes) => MapSet.t(integer()),
           hash: hash(),
           mass: pos_integer(),
-          ast: Macro.t(),
           file: String.t(),
           line: pos_integer(),
-          sub_hashes: MapSet.t(integer())
+          fragment_id: non_neg_integer(),
+          line_range: Location.line_range()
         }
 
   # Minimum AST mass for a sub-node to contribute a sub-hash.
@@ -32,10 +34,16 @@ defmodule ExDNA.AST.Fingerprint do
 
   @doc """
   Walk an AST and return all subtree fragments that meet `min_mass`.
+
+  Set `:include_ast` or `:include_sub_hashes` to `false` to omit those fields.
+  Both default to `true`. Fragment IDs and line ranges are stable across
+  payload options for the same AST and normalization settings.
   """
   @spec fragments(Macro.t(), String.t(), pos_integer(), keyword()) :: [fragment()]
   def fragments(ast, file, min_mass, opts \\ []) do
     ctx = %{
+      include_ast: Keyword.get(opts, :include_ast, true),
+      include_sub_hashes: Keyword.get(opts, :include_sub_hashes, true),
       file: file,
       min_mass: min_mass,
       norm_opts: Keyword.take(opts, [:literal_mode, :normalize_pipes, :normalize_variables]),
@@ -46,15 +54,15 @@ defmodule ExDNA.AST.Fingerprint do
     }
 
     {_ast, frags, _sub_hashes} = walk(ast, ctx, [])
-    frags
+    Enum.with_index(frags, fn frag, index -> Map.put(frag, :fragment_id, index) end)
   end
 
   # __block__ — walk children, track per-child sub-hashes for window construction
   defp walk({:__block__, _meta, args} = node, ctx, acc) when is_list(args) do
     {acc, per_child_subs, all_subs} =
-      Enum.reduce(args, {acc, [], MapSet.new()}, fn child, {a, per_child, all} ->
+      Enum.reduce(args, {acc, [], empty_subs(ctx)}, fn child, {a, per_child, all} ->
         {_, a, child_s} = walk(child, ctx, a)
-        {a, [child_s | per_child], MapSet.union(all, child_s)}
+        {a, [child_s | per_child], union_subs(all, child_s)}
       end)
 
     per_child_subs = Enum.reverse(per_child_subs)
@@ -72,7 +80,7 @@ defmodule ExDNA.AST.Fingerprint do
   # Module attribute (@attr value) — skip ignored attributes, fingerprint the rest
   defp walk({:@, _meta, [{attr_name, _, _}]} = node, ctx, acc) when is_atom(attr_name) do
     if MapSet.member?(ctx.ignored_attrs, attr_name) do
-      {node, acc, MapSet.new()}
+      {node, acc, empty_subs(ctx)}
     else
       do_walk_call(node, ctx, acc)
     end
@@ -81,7 +89,7 @@ defmodule ExDNA.AST.Fingerprint do
   # Regular call nodes — walk children, fingerprint if large enough
   defp walk({form, _meta, args} = node, ctx, acc) when is_list(args) do
     if excluded_macro?(form, ctx.excluded) do
-      {node, acc, MapSet.new()}
+      {node, acc, empty_subs(ctx)}
     else
       do_walk_call(node, ctx, acc)
     end
@@ -90,7 +98,7 @@ defmodule ExDNA.AST.Fingerprint do
   defp walk({left, right}, ctx, acc) do
     {_, acc, subs_l} = walk(left, ctx, acc)
     {_, acc, subs_r} = walk(right, ctx, acc)
-    {{left, right}, acc, MapSet.union(subs_l, subs_r)}
+    {{left, right}, acc, union_subs(subs_l, subs_r)}
   end
 
   defp walk(list, ctx, acc) when is_list(list) do
@@ -98,7 +106,7 @@ defmodule ExDNA.AST.Fingerprint do
     {list, acc, subs}
   end
 
-  defp walk(leaf, _ctx, acc), do: {leaf, acc, MapSet.new()}
+  defp walk(leaf, ctx, acc), do: {leaf, acc, empty_subs(ctx)}
 
   defp do_walk_call({form, _meta, args} = node, ctx, acc) do
     {acc, child_subs} = walk_children(args, ctx, acc)
@@ -106,28 +114,21 @@ defmodule ExDNA.AST.Fingerprint do
     mass = mass(node)
 
     my_sub_hash =
-      if mass >= @sub_hash_min_mass do
+      if ctx.include_sub_hashes and mass >= @sub_hash_min_mass do
         child_forms = Enum.map(args, &child_form/1)
         MapSet.new([:erlang.phash2({form, child_forms, mass})])
       else
-        MapSet.new()
+        empty_subs(ctx)
       end
 
-    all_subs = MapSet.union(child_subs, my_sub_hash)
+    all_subs = union_subs(child_subs, my_sub_hash)
 
     if mass >= ctx.min_mass do
       normalized = Normalizer.normalize(node, ctx.norm_opts)
       hash = compute_hash(normalized)
       line = Location.start_line(node)
 
-      frag = %{
-        hash: hash,
-        mass: mass,
-        ast: node,
-        file: ctx.file,
-        line: line,
-        sub_hashes: all_subs
-      }
+      frag = fragment(node, hash, mass, line, all_subs, ctx)
 
       {node, [frag | acc], all_subs}
     else
@@ -136,9 +137,9 @@ defmodule ExDNA.AST.Fingerprint do
   end
 
   defp walk_children(children, ctx, acc) do
-    Enum.reduce(children, {acc, MapSet.new()}, fn child, {a, subs} ->
+    Enum.reduce(children, {acc, empty_subs(ctx)}, fn child, {a, subs} ->
       {_, a, child_s} = walk(child, ctx, a)
-      {a, MapSet.union(subs, child_s)}
+      {a, union_subs(subs, child_s)}
     end)
   end
 
@@ -178,7 +179,7 @@ defmodule ExDNA.AST.Fingerprint do
       |> Enum.chunk_every(window_size, 1, :discard)
       |> Enum.reduce(acc_outer, fn window_with_subs, acc_inner ->
         {window, subs_list} = Enum.unzip(window_with_subs)
-        window_subs = Enum.reduce(subs_list, MapSet.new(), &MapSet.union/2)
+        window_subs = Enum.reduce(subs_list, empty_subs(ctx), &union_subs/2)
         maybe_window_fragment(window, window_subs, ctx, acc_inner)
       end)
     end)
@@ -194,18 +195,30 @@ defmodule ExDNA.AST.Fingerprint do
       normalized = Normalizer.normalize(synthetic, ctx.norm_opts)
       hash = compute_hash(normalized)
 
-      frag = %{
-        hash: hash,
-        mass: combined_mass,
-        ast: synthetic,
-        file: ctx.file,
-        line: Location.start_line(synthetic),
-        sub_hashes: window_subs
-      }
+      frag =
+        fragment(synthetic, hash, combined_mass, Location.start_line(synthetic), window_subs, ctx)
 
       [frag | acc]
     end
   end
+
+  defp fragment(ast, hash, mass, line, sub_hashes, ctx) do
+    metadata = %{
+      hash: hash,
+      mass: mass,
+      file: ctx.file,
+      line: line,
+      line_range: Location.line_range(ast)
+    }
+
+    metadata = if ctx.include_ast, do: Map.put(metadata, :ast, ast), else: metadata
+    if ctx.include_sub_hashes, do: Map.put(metadata, :sub_hashes, sub_hashes), else: metadata
+  end
+
+  defp empty_subs(%{include_sub_hashes: false}), do: nil
+  defp empty_subs(_ctx), do: MapSet.new()
+  defp union_subs(nil, nil), do: nil
+  defp union_subs(left, right), do: MapSet.union(left, right)
 
   # --- Helpers ---
 

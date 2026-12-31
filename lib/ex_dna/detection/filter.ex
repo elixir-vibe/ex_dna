@@ -52,8 +52,12 @@ defmodule ExDNA.Detection.Filter do
     end
   end
 
-  defp line_interval(%{ast: ast, line: fallback_line}) do
-    case Location.line_range(ast) do
+  defp line_interval(%{line_range: {start_line, end_line}})
+       when is_integer(start_line) and is_integer(end_line),
+       do: {start_line, end_line}
+
+  defp line_interval(%{line: fallback_line} = fragment) do
+    case Location.line_range(Map.get(fragment, :ast)) do
       {start_line, end_line} when is_integer(start_line) and is_integer(end_line) ->
         {start_line, end_line}
 

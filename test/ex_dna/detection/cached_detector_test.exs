@@ -2,7 +2,7 @@ defmodule ExDNA.Detection.CachedDetectorTest do
   use ExUnit.Case, async: true
 
   alias ExDNA.{Cache, Config}
-  alias ExDNA.Detection.CachedDetector
+  alias ExDNA.Detection.{CachedDetector, Detector, Pipeline}
 
   @moduletag :tmp_dir
   setup %{tmp_dir: dir} do
@@ -21,6 +21,57 @@ defmodule ExDNA.Detection.CachedDetectorTest do
     assert clones != []
 
     assert {:noop, ^clones, 2} = CachedDetector.run(config, cache_path: cache_path)
+  end
+
+  test "rejects legacy partial entries and clones outside the inventory", %{
+    config: config,
+    cache_path: path
+  } do
+    hash = Cache.config_hash(config)
+    digests = config |> Pipeline.collect_files() |> Cache.source_digests()
+    File.write!(path, :erlang.term_to_binary({5, hash, digests, []}))
+    assert {:ok, [clone | _], 2} = CachedDetector.run(config, cache_path: path)
+    [first | rest] = clone.fragments
+    stale = %{clone | fragments: [%{first | file: "renamed.ex"} | rest]}
+    Cache.write(%{digests: digests, clones: [stale]}, path, hash)
+    assert {:ok, [^clone | _], 2} = CachedDetector.run(config, cache_path: path)
+  end
+
+  test "edits between lookup and fingerprinting cannot poison the cache", %{
+    config: config,
+    cache_path: path,
+    dir: dir
+  } do
+    digests = config |> Pipeline.collect_files() |> Cache.source_digests()
+    file = Path.join(dir, "dup_b.ex")
+    original = File.read!(file)
+    File.write!(file, "defmodule Changed, do: :ok")
+
+    {result, warning} =
+      ExUnit.CaptureIO.with_io(:stderr, fn ->
+        CachedDetector.run_cached(config, digests, &Detector.parse_file(&1, config),
+          cache_path: path
+        )
+      end)
+
+    assert result == {:ok, [], 1}
+    assert warning =~ file
+    File.write!(file, original)
+    assert {:ok, [_ | _], 2} = CachedDetector.run(config, cache_path: path)
+  end
+
+  test "a skipped input cannot populate a complete cache", %{
+    config: config,
+    cache_path: path,
+    dir: dir
+  } do
+    File.write!(Path.join(dir, "invalid.ex"), "defmodule Broken do")
+
+    for _ <- 1..2 do
+      assert {:ok, [_ | _], 2} = CachedDetector.run(config, cache_path: path)
+    end
+
+    refute File.exists?(path)
   end
 
   test "same-mtime content changes refresh analysis", %{

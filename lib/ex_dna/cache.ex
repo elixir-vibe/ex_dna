@@ -7,7 +7,7 @@ defmodule ExDNA.Cache do
   configuration changes, callers rerun normal analysis and replace the result.
   """
 
-  @cache_version 5
+  @cache_version 6
 
   @type state :: %{
           digests: %{String.t() => binary() | nil},

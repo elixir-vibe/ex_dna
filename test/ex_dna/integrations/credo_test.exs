@@ -1,9 +1,9 @@
 defmodule ExDNA.CredoTest do
   use Credo.Test.Case
 
-  alias Credo.Service.SourceFileSource
+  alias Credo.Service.{SourceFileAST, SourceFileSource}
   alias ExDNA.Credo, as: Check
-  alias ExDNA.Detection.AnalysisError
+  alias ExDNA.Detection.{AnalysisError, CachedDetector}
 
   setup_all do
     Application.ensure_all_started(:credo)
@@ -74,6 +74,60 @@ defmodule ExDNA.CredoTest do
       |> run_check(Check, paths: [], min_mass: 10)
 
     assert issues == []
+  end
+
+  test "invalid files are skipped without preventing valid clone reports" do
+    invalid = Credo.SourceFile.parse("defmodule Broken do", "broken.ex")
+    assert invalid.status == :invalid
+
+    issues =
+      run_check(
+        [
+          invalid,
+          to_source_file(@duplicate_a, "valid_a.ex"),
+          to_source_file(@duplicate_b, "valid_b.ex")
+        ],
+        Check,
+        paths: [],
+        min_mass: 5
+      )
+
+    assert issues != []
+    refute Enum.any?(issues, &(&1.filename == "broken.ex"))
+    assert Enum.all?(issues, &(&1.line_no > 0 and &1.message =~ "mass:"))
+  end
+
+  test "cached suppression comments are respected when disk contents differ" do
+    path = Path.join(System.tmp_dir!(), "exdna_credo_#{System.unique_integer([:positive])}.ex")
+    File.write!(path, @duplicate_a)
+    on_exit(fn -> File.rm(path) end)
+    suppressed = "# ex_dna:disable-for-this-file\n" <> @duplicate_a
+
+    issues =
+      run_check(
+        [to_source_file(suppressed, path), to_source_file(@duplicate_b, "cached_b.ex")],
+        Check,
+        paths: [],
+        min_mass: 5
+      )
+
+    assert issues == []
+  end
+
+  test "fuzzy mode reports near-miss clones with cached files" do
+    changed = String.replace(@duplicate_b, "Enum.take(5)", "Enum.reverse()")
+
+    issues =
+      run_check(
+        [to_source_file(@duplicate_a, "fuzzy_a.ex"), to_source_file(changed, "fuzzy_b.ex")],
+        Check,
+        paths: [],
+        min_mass: 5,
+        min_similarity: 0.7
+      )
+
+    assert Enum.any?(issues, &(&1.message =~ "near-miss"))
+    assert Enum.all?(issues, &(&1.line_no > 0))
   end
 
   test "respects ExDNA paths instead of analyzing every Credo source file" do
@@ -259,17 +313,58 @@ defmodule ExDNA.CredoTest do
 
     test "reuses the previous result and still maps issues to source files", %{tmp_dir: dir} do
       cache_path = Path.join(dir, ".ex_dna_cache")
-      sources = [to_source_file(@duplicate_a, "a.ex"), to_source_file(@duplicate_b, "b.ex")]
+
+      sources =
+        for {name, source} <- [{"a.ex", @duplicate_a}, {"b.ex", @duplicate_b}] do
+          path = Path.join(dir, name)
+          File.write!(path, source)
+          to_source_file(source, path)
+        end
+
       params = [paths: [], min_mass: 5, cache: true, cache_path: cache_path]
 
       first = run_check(sources, Check, params)
       assert length(first) >= 2
       assert File.exists?(cache_path)
 
-      second = run_check(sources, Check, params)
+      source = hd(sources)
+      ast = Credo.SourceFile.ast(source)
+      SourceFileAST.put(source, nil)
+
+      second =
+        try do
+          run_check(sources, Check, params)
+        after
+          SourceFileAST.put(source, ast)
+        end
 
       assert Enum.map(second, &{&1.filename, &1.line_no}) ==
                Enum.map(first, &{&1.filename, &1.line_no})
+
+      config = ExDNA.Config.new(paths: [dir], min_mass: 5, cache_path: cache_path)
+      assert {:noop, [_ | _], 2} = CachedDetector.run(config)
+
+      changed = to_source_file(@unique_a, Path.join(dir, "a.ex"))
+      assert run_check([changed, List.last(sources)], Check, params) == []
+    end
+
+    test "missing ETS entries respect on_error with caching enabled", %{tmp_dir: dir} do
+      missing = %Credo.SourceFile{
+        filename: "missing.ex",
+        status: :valid,
+        hash: String.duplicate("A", 64)
+      }
+
+      params = [paths: [], cache: true, cache_path: Path.join(dir, "cache")]
+
+      {[], warning} =
+        ExUnit.CaptureIO.with_io(:stderr, fn -> run_check([missing], Check, params) end)
+
+      assert warning =~ "missing.ex"
+
+      assert_raise AnalysisError, ~r/missing\.ex/, fn ->
+        run_check([missing], Check, [on_error: :raise] ++ params)
+      end
     end
   end
 
@@ -291,7 +386,7 @@ defmodule ExDNA.CredoTest do
           |> run_check(Check, paths: [], min_mass: 5)
         end)
 
-      assert output =~ "ExDNA skipped broken.ex"
+      assert output =~ ~r/ExDNA skipped .*broken\.ex/
       assert length(issues) >= 2
     end
 

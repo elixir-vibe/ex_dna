@@ -37,22 +37,30 @@ defmodule ExDNA.Detection.Clone do
   @doc """
   Build a clone from a group of matching fragments.
 
-  Source snippets are computed eagerly since every surviving clone
-  will have them accessed by reporters and stats.
+  AST-rich fragments produce eager snippets for reporters and stats.
+  Metadata-only fragments retain recovery information and defer snippets
+  until the surviving clone is hydrated.
   """
   @spec from_fragments([map()], clone_type()) :: t()
   def from_fragments(frags, type) do
     mass = frags |> List.first() |> Map.get(:mass, 0)
 
-    locations =
-      Enum.map(frags, fn f ->
-        %{file: f.file, line: f.line, ast: f.ast, mass: f.mass}
-      end)
+    {locations, snippets} =
+      if Enum.all?(frags, &Map.has_key?(&1, :ast)) do
+        locations =
+          Enum.map(frags, fn f ->
+            %{file: f.file, line: f.line, ast: f.ast, mass: f.mass}
+          end)
 
-    snippets =
-      Enum.map(frags, fn f ->
-        f.ast |> unwrap_grouped_def() |> safe_to_string()
-      end)
+        snippets =
+          Enum.map(frags, fn f ->
+            f.ast |> unwrap_grouped_def() |> safe_to_string()
+          end)
+
+        {locations, snippets}
+      else
+        {frags, []}
+      end
 
     %__MODULE__{
       type: type,

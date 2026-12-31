@@ -6,6 +6,15 @@ defmodule ExDNA.Detection.Pipeline do
   alias ExDNA.Detection.Clone
   alias ExDNA.Refactor.Suggestion
 
+  @spec fingerprint_config(Config.t(), :type_i | :type_ii) :: map()
+  def fingerprint_config(config, :type_i) do
+    config |> Map.from_struct() |> Map.merge(%{literal_mode: :keep, normalize_variables: false})
+  end
+
+  def fingerprint_config(config, :type_ii) do
+    config |> Map.from_struct() |> Map.put(:normalize_variables, true)
+  end
+
   @spec collect_files(Config.t()) :: [String.t()]
   def collect_files(%Config{paths: paths, ignore: ignore_patterns}) do
     ignored_files =
@@ -44,11 +53,13 @@ defmodule ExDNA.Detection.Pipeline do
     fingerprint_ast(ast, file, config, source)
   end
 
-  @spec fingerprint_ast(Macro.t(), String.t(), Config.t(), String.t()) :: [Fingerprint.fragment()]
-  def fingerprint_ast(ast, file, config, source) do
+  @spec fingerprint_ast(Macro.t(), String.t(), Config.t() | map(), String.t(), keyword()) :: [
+          Fingerprint.fragment()
+        ]
+  def fingerprint_ast(ast, file, config, source, opts \\ []) do
     case prepare_ast(ast, source) do
       :suppressed -> []
-      {:ok, prepared} -> fingerprint_prepared(prepared, file, config)
+      {:ok, prepared} -> fingerprint_prepared(prepared, file, config, opts)
     end
   end
 
@@ -75,10 +86,12 @@ defmodule ExDNA.Detection.Pipeline do
   @doc """
   Fingerprint an AST returned by `prepare_ast/2`.
   """
-  @spec fingerprint_prepared(Macro.t(), String.t(), Config.t() | map()) ::
+  @spec fingerprint_prepared(Macro.t(), String.t(), Config.t() | map(), keyword()) ::
           [Fingerprint.fragment()]
-  def fingerprint_prepared(ast, file, config) do
+  def fingerprint_prepared(ast, file, config, opts \\ []) do
     Fingerprint.fragments(ast, file, config.min_mass,
+      include_ast: Keyword.get(opts, :include_ast, true),
+      include_sub_hashes: Keyword.get(opts, :include_sub_hashes, true),
       literal_mode: config.literal_mode,
       normalize_pipes: config.normalize_pipes,
       excluded_macros: config.excluded_macros,
@@ -94,7 +107,11 @@ defmodule ExDNA.Detection.Pipeline do
     fragments
     |> Enum.group_by(& &1.hash)
     |> Enum.filter(fn {_hash, group} -> length(group) >= 2 end)
-    |> Enum.map(fn {_hash, group} -> Clone.from_fragments(group, type) end)
+    |> Enum.map(fn {_hash, group} ->
+      group
+      |> Enum.sort_by(&{&1.file, &1.line, &1.mass, Map.get(&1, :fragment_id)})
+      |> Clone.from_fragments(type)
+    end)
   end
 
   @spec attach_suggestion(Clone.t()) :: Clone.t()
@@ -127,11 +144,16 @@ defmodule ExDNA.Detection.Pipeline do
   def parse_with_timeout(source, file, timeout) do
     task =
       Task.async(fn ->
-        Code.string_to_quoted(source, line: 1, columns: true, file: file)
+        try do
+          Code.string_to_quoted(source, line: 1, columns: true, file: file)
+        catch
+          kind, reason -> {:failed, kind, reason, __STACKTRACE__}
+        end
       end)
 
     case Task.yield(task, timeout) || Task.shutdown(task) do
       {:ok, {:ok, ast}} -> {:ok, ast}
+      {:ok, {:failed, kind, reason, stack}} -> :erlang.raise(kind, reason, stack)
       _ -> :error
     end
   end

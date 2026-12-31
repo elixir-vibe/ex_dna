@@ -22,10 +22,19 @@ defmodule ExDNA.Detection.CachedDetector do
   """
   @spec run(Config.t(), keyword()) :: result()
   def run(%Config{} = config, opts \\ []) do
-    files = Pipeline.collect_files(config)
+    digests = config |> Pipeline.collect_files() |> Cache.source_digests()
+    run_cached(config, digests, &Detector.parse_file(&1, config), opts)
+  end
 
-    run_cached(config, opts, Cache.source_digests(files), length(files), fn ->
-      Detector.run(config)
+  @doc false
+  def run_cached(config, digests, loader, opts \\ []) do
+    run_cached(config, opts, digests, map_size(digests), fn ->
+      files = digests |> Map.keys() |> Enum.sort()
+
+      {clones, count} =
+        Detector.run_from_files(config, files, &load_verified(&1, loader, digests))
+
+      {clones, count, count == length(files)}
     end)
   end
 
@@ -43,15 +52,13 @@ defmodule ExDNA.Detection.CachedDetector do
         ) :: result()
   def run_on_pairs(%Config{} = config, file_ast_pairs, opts \\ [])
       when is_list(file_ast_pairs) do
-    run_cached(
-      config,
-      opts,
-      pair_digests(file_ast_pairs),
-      Detector.count_parsed(file_ast_pairs),
-      fn ->
-        Detector.run(config, file_ast_pairs)
-      end
-    )
+    count = Detector.count_parsed(file_ast_pairs)
+    digests = pair_digests(file_ast_pairs)
+
+    run_cached(config, opts, digests, count, fn ->
+      {clones, complete} = Detector.run_detection(config, file_ast_pairs)
+      {clones, count, complete and count == length(file_ast_pairs)}
+    end)
   end
 
   defp run_cached(config, opts, current_digests, files_count, detect) do
@@ -60,12 +67,34 @@ defmodule ExDNA.Detection.CachedDetector do
     config_hash = Cache.config_hash(config)
     cached = Cache.read(cache_path, config_hash)
 
-    if not force? and cached.clones != nil and cached.digests == current_digests do
+    if not force? and reusable?(cached, current_digests) do
       {:noop, cached.clones, files_count}
     else
-      {clones, files_analyzed} = detect.()
-      Cache.write(%{digests: current_digests, clones: clones}, cache_path, config_hash)
+      {clones, files_analyzed, complete} = detect.()
+
+      if complete and files_analyzed == map_size(current_digests) do
+        Cache.write(%{digests: current_digests, clones: clones}, cache_path, config_hash)
+      end
+
       {:ok, clones, files_analyzed}
+    end
+  end
+
+  defp reusable?(%{digests: digests, clones: clones}, digests) when is_list(clones) do
+    Enum.all?(clones, fn clone ->
+      Enum.all?(clone.fragments, &Map.has_key?(digests, Path.expand(&1.file)))
+    end)
+  end
+
+  defp reusable?(_, _), do: false
+
+  defp load_verified(file, loader, digests) do
+    with {:ok, _, source} = loaded <- loader.(file) do
+      if Cache.source_digest(source) != Map.fetch!(digests, file) do
+        raise ArgumentError, "source changed since cache lookup: #{file}"
+      end
+
+      loaded
     end
   end
 
