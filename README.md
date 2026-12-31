@@ -293,8 +293,25 @@ rest of the run finish; `on_error: :raise` fails the check instead.
 4. **Detect** — group by hash (Type I/II); use inverted index on sub-hashes +
    Jaccard similarity + tree edit distance for Type III
 5. **Filter** — prune nested clones, keep the largest match per location
-6. **Suggest** — anti-unify each clone pair to compute the common structure,
+6. **Reload** — for exact and renamed matches, keep compact fingerprints until
+   filtering finishes. Reload only the files with surviving matches and verify
+   that their contents still match the analyzed snapshots.
+7. **Suggest** — anti-unify each clone pair to compute the common structure,
    generate extract-function/macro/behaviour suggestions
+
+### Benchmarking detection
+
+Run [the benchmark](bench/detection.exs) in a fresh VM for each sample. For the
+reference corpus, point it at `lib/` in an Elixir v1.20.0 checkout (484 files,
+excluding fixtures). Compare five runs per mode with the same checkout and
+scheduler count. The script reports uncached analysis time, peak process RSS
+on Linux, and a signature of the findings. Credo timing starts after parsing.
+
+```sh
+MIX_ENV=prod mix compile
+elixir -pa '_build/prod/lib/*/ebin' bench/detection.exs disk /path/to/elixir/lib
+elixir -pa '_build/prod/lib/*/ebin' bench/detection.exs credo /path/to/elixir/lib
+```
 
 ## Part of Elixir Vibe
 

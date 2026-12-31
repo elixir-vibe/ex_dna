@@ -809,9 +809,7 @@ defmodule ExDNA.Detection.DetectorTest do
     end
     """
 
-    # A nil source makes suppression scanning raise inside the task for that
-    # file only; the AST itself is valid so parsing is not what fails.
-    defp pairs_with_crashing_file do
+    defp pairs_with_missing_source do
       ast = Code.string_to_quoted!(@dup_a, columns: true)
 
       [
@@ -825,7 +823,7 @@ defmodule ExDNA.Detection.DetectorTest do
       config = Config.new(paths: [], reporters: [], min_mass: 5, on_error: :warn)
 
       {{clones, files_analyzed}, output} =
-        with_io(:stderr, fn -> Detector.run(config, pairs_with_crashing_file()) end)
+        with_io(:stderr, fn -> Detector.run(config, pairs_with_missing_source()) end)
 
       assert output =~ "warning: ExDNA skipped broken.ex"
       assert output =~ "FunctionClauseError"
@@ -841,7 +839,7 @@ defmodule ExDNA.Detection.DetectorTest do
 
       error =
         assert_raise ExDNA.Detection.AnalysisError, fn ->
-          Detector.run(config, pairs_with_crashing_file())
+          Detector.run(config, pairs_with_missing_source())
         end
 
       assert error.file == "broken.ex"
@@ -849,22 +847,28 @@ defmodule ExDNA.Detection.DetectorTest do
       assert Exception.message(error) =~ "FunctionClauseError"
     end
 
-    test "a file whose parse exceeds parse_timeout is skipped, not fatal", %{dir: dir} do
+    test "parser crashes follow the per-file error policy", %{dir: dir} do
       write_fixture(dir, "a.ex", @dup_a)
       write_fixture(dir, "b.ex", @dup_b)
+      bad = write_fixture(dir, "bad.ex", <<255>>)
+      config = Config.new(paths: [dir], min_mass: 5)
+      assert {{[_ | _], 2}, warning} = with_io(:stderr, fn -> Detector.run(config) end)
+      assert warning =~ bad
 
+      assert_raise ExDNA.Detection.AnalysisError, ~r/bad\.ex/, fn ->
+        Detector.run(%{config | on_error: :raise})
+      end
+    end
+
+    test "a file whose parse exceeds parse_timeout is excluded", %{dir: dir} do
       big =
         "defmodule Big do\n" <>
-          Enum.map_join(1..3000, "\n", &"  def f#{&1}(x), do: x + #{&1}") <>
+          Enum.map_join(1..5000, "\n", &"  def f(#{&1}), do: #{&1}") <>
           "\nend\n"
 
       write_fixture(dir, "big.ex", big)
-
-      config = Config.new(paths: [dir], reporters: [], min_mass: 5, parse_timeout: 1)
-      {clones, files_analyzed} = Detector.run(config)
-
-      assert files_analyzed <= 3
-      assert Enum.any?(clones, fn c -> Enum.any?(c.fragments, &(&1.file =~ "a.ex")) end)
+      assert {:ok, _} = Code.string_to_quoted(big)
+      assert {[], 0} = Detector.run(Config.new(paths: [dir], parse_timeout: 1))
     end
   end
 end

@@ -144,30 +144,34 @@ if Code.ensure_loaded?(Credo.Check) do
     @impl true
     def run_on_all_source_files(exec, source_files, params) do
       config = build_config(params)
-      source_files = filter_source_files(source_files, config)
-      source_file_index = Map.new(source_files, &{Path.expand(&1.filename), &1})
 
-      file_ast_pairs =
+      files =
         source_files
+        |> filter_source_files(config)
         |> Enum.filter(&(&1.status == :valid))
-        |> Enum.map(fn sf ->
-          {sf.filename, Credo.SourceFile.ast(sf), Credo.SourceFile.source(sf)}
-        end)
 
-      config
-      |> detect(file_ast_pairs)
+      source_file_index = Map.new(files, &{Path.expand(&1.filename), &1})
+      filenames = Enum.map(files, & &1.filename)
+
+      loader = fn file ->
+        source_file = Map.fetch!(source_file_index, Path.expand(file))
+        {:ok, Credo.SourceFile.ast(source_file), Credo.SourceFile.source(source_file)}
+      end
+
+      detect_clones(config, filenames, source_file_index, loader)
       |> Enum.each(&append_issues(&1, exec, source_file_index, params))
 
       :ok
     end
 
-    defp detect(%Config{cache: true} = config, file_ast_pairs) do
-      {_status, clones, _files_analyzed} = CachedDetector.run_on_pairs(config, file_ast_pairs)
+    defp detect_clones(%Config{cache: true} = config, _filenames, index, loader) do
+      digests = Map.new(index, fn {path, sf} -> {path, Base.decode16!(sf.hash, case: :mixed)} end)
+      {_status, clones, _count} = CachedDetector.run_cached(config, digests, loader)
       clones
     end
 
-    defp detect(config, file_ast_pairs) do
-      {clones, _files_analyzed} = Detector.run(config, file_ast_pairs)
+    defp detect_clones(config, filenames, _index, loader) do
+      {clones, _count} = Detector.run_from_files(config, filenames, loader)
       clones
     end
 
@@ -181,7 +185,7 @@ if Code.ensure_loaded?(Credo.Check) do
 
         issue =
           format_issue(issue_meta,
-            message: build_message(clone, format_locations(others)),
+            message: build_message(clone, format_locations(others, source_file_index)),
             line_no: frag.line,
             trigger: Issue.no_trigger(),
             severity: Severity.compute(length(clone.fragments), 1)
@@ -201,13 +205,14 @@ if Code.ensure_loaded?(Credo.Check) do
       left.file == right.file and left.line == right.line
     end
 
-    defp format_locations(fragments) do
-      Enum.map_join(fragments, ", ", fn f -> "#{f.file}:#{f.line}" end)
+    defp format_locations(fragments, index) do
+      Enum.map_join(fragments, ", ", fn f ->
+        "#{index[Path.expand(f.file)].filename}:#{f.line}"
+      end)
     end
 
     defp build_config(params) do
       Config.new(
-        paths: [],
         reporters: [],
         min_mass: Params.get(params, :min_mass, __MODULE__),
         min_occurrences: Params.get(params, :min_occurrences, __MODULE__),

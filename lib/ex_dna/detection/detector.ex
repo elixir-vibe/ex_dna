@@ -10,7 +10,7 @@ defmodule ExDNA.Detection.Detector do
   """
 
   alias ExDNA.Config
-  alias ExDNA.Detection.{AnalysisError, Clone, Filter, Fuzzy, Pipeline}
+  alias ExDNA.Detection.{AnalysisError, Clone, Filter, FragmentLoader, Fuzzy, Pipeline}
   alias ExDNA.Refactor.BehaviourSuggestion
 
   @doc """
@@ -18,17 +18,7 @@ defmodule ExDNA.Detection.Detector do
   """
   @spec run(Config.t()) :: {[Clone.t()], non_neg_integer()}
   def run(%Config{} = config) do
-    files = Pipeline.collect_files(config)
-
-    pairs =
-      files
-      |> isolated_stream(fn file -> parse_file(file, config) end)
-      |> Enum.flat_map(fn
-        {:ok, result} -> result
-        {:error, file, reason} -> handle_failure(file, reason, config)
-      end)
-
-    {run_detection(config, pairs), length(pairs)}
+    run_from_files(config, Pipeline.collect_files(config), &parse_file(&1, config))
   end
 
   @doc """
@@ -40,7 +30,8 @@ defmodule ExDNA.Detection.Detector do
   @spec run(Config.t(), [{String.t(), Macro.t()} | {String.t(), Macro.t(), String.t()}]) ::
           {[Clone.t()], non_neg_integer()}
   def run(%Config{} = config, file_ast_pairs) when is_list(file_ast_pairs) do
-    {run_detection(config, file_ast_pairs), count_parsed(file_ast_pairs)}
+    {clones, _complete} = run_detection(config, file_ast_pairs)
+    {clones, count_parsed(file_ast_pairs)}
   end
 
   @doc false
@@ -53,6 +44,122 @@ defmodule ExDNA.Detection.Detector do
     end)
   end
 
+  @doc """
+  Run detection with bounded file loading. The loader is invoked inside each
+  fingerprint worker, then again only for files that appear in reported clones.
+  """
+  @spec run_from_files(Config.t(), [String.t()], FragmentLoader.loader()) ::
+          {[Clone.t()], non_neg_integer()}
+  def run_from_files(%Config{} = config, filenames, loader) do
+    {type_i, type_ii, count, snapshots} =
+      filenames
+      |> Task.async_stream(
+        fn file ->
+          {file, guarded(fn -> fingerprint_file(config, file, loader) end)}
+        end,
+        max_concurrency: System.schedulers_online(),
+        timeout: :infinity,
+        ordered: false
+      )
+      |> Enum.reduce({[], [], 0, %{}}, fn
+        {:ok, {file, {:ok, first, second, snapshot}}},
+        {all_first, all_second, count, snapshots} ->
+          {[first | all_first], [second | all_second], count + 1,
+           Map.put(snapshots, file, snapshot)}
+
+        {:ok, {_file, :error}}, acc ->
+          acc
+
+        {:ok, {file, {:error, reason}}}, acc ->
+          handle_failure(config, file, reason)
+          acc
+
+        {:exit, reason}, _acc ->
+          exit(reason)
+      end)
+
+    checked_loader = &load_snapshot(&1, loader, snapshots, config)
+    detect_loaded(config, List.flatten(type_i), List.flatten(type_ii), checked_loader, count)
+  end
+
+  defp detect_loaded(config, first, second, loader, count) do
+    case detect_from_fragments(config, first, second, loader) do
+      {:skipped, files} ->
+        # Removing a match can expose clones previously pruned as nested.
+        failed? = &MapSet.member?(files, &1.file)
+
+        detect_loaded(
+          config,
+          Enum.reject(first, failed?),
+          Enum.reject(second, failed?),
+          loader,
+          count - MapSet.size(files)
+        )
+
+      clones ->
+        {clones, count}
+    end
+  end
+
+  defp load_snapshot(file, loader, snapshots, config) do
+    case guarded(fn -> loader.(file) end) do
+      {:ok, ast, source} = loaded when not is_nil(ast) ->
+        if FragmentLoader.snapshot(ast, source) != Map.fetch!(snapshots, file) do
+          raise ArgumentError, "clone source changed during detection: #{file}"
+        end
+
+        loaded
+
+      {:error, reason} ->
+        handle_failure(config, file, reason)
+        :skip
+
+      _ ->
+        handle_failure(config, file, :reload_failed)
+        :skip
+    end
+  end
+
+  @doc false
+  @spec fingerprint_file(Config.t(), String.t(), FragmentLoader.loader()) ::
+          {:ok, [map()], [map()], binary()} | :error
+  def fingerprint_file(config, file, loader) do
+    case loader.(file) do
+      {:ok, ast, source} when not is_nil(ast) ->
+        fuzzy? = config.min_similarity < 1.0
+
+        {first, second} =
+          case Pipeline.prepare_ast(ast, source) do
+            :suppressed ->
+              {[], []}
+
+            {:ok, prepared} ->
+              {Pipeline.fingerprint_prepared(
+                 prepared,
+                 file,
+                 Pipeline.fingerprint_config(config, :type_i),
+                 include_ast: fuzzy?,
+                 include_sub_hashes: fuzzy?
+               ),
+               Pipeline.fingerprint_prepared(
+                 prepared,
+                 file,
+                 Pipeline.fingerprint_config(config, :type_ii),
+                 include_ast: false,
+                 include_sub_hashes: false
+               )}
+          end
+
+        {:ok, first, second, FragmentLoader.snapshot(ast, source)}
+
+      :error ->
+        :error
+
+      {:ok, nil, _source} ->
+        :error
+    end
+  end
+
   @doc false
   @spec run_from_fragments(Config.t(), [map()], [map()], [
           {String.t(), Macro.t()} | {String.t(), Macro.t(), String.t()}
@@ -62,9 +169,24 @@ defmodule ExDNA.Detection.Detector do
     detect_from_fragments(config, type_i_fragments, type_ii_fragments, file_ast_pairs)
   end
 
-  defp run_detection(config, file_ast_pairs) do
-    {type_i_fragments, type_ii_fragments} = fingerprint_pairs(file_ast_pairs, config)
-    detect_from_fragments(config, type_i_fragments, type_ii_fragments, file_ast_pairs)
+  @doc false
+  def run_detection(config, file_ast_pairs) do
+    type_i_config = Pipeline.fingerprint_config(config, :type_i)
+    type_ii_config = Pipeline.fingerprint_config(config, :type_ii)
+
+    {type_i_fragments, type_ii_fragments, complete} =
+      Enum.reduce(file_ast_pairs, {[], [], true}, fn pair, {first, second, complete} ->
+        case fingerprint_pair(pair, type_i_config, type_ii_config) do
+          {:ok, a, b} ->
+            {a ++ first, b ++ second, complete}
+
+          {:error, reason} ->
+            handle_failure(config, elem(pair, 0), reason)
+            {first, second, false}
+        end
+      end)
+
+    {detect_from_fragments(config, type_i_fragments, type_ii_fragments, file_ast_pairs), complete}
   end
 
   defp detect_from_fragments(config, type_i_fragments, type_ii_fragments, file_ast_pairs) do
@@ -81,115 +203,78 @@ defmodule ExDNA.Detection.Detector do
 
     type_iii_clones = find_fuzzy_clones(type_i_fragments, exact_clones, config)
 
-    (exact_clones ++ type_iii_clones)
-    |> Enum.filter(&(length(&1.fragments) >= config.min_occurrences))
-    |> Enum.map(&Pipeline.attach_suggestion/1)
-    |> BehaviourSuggestion.analyze(ast_map(file_ast_pairs))
-    |> Enum.sort_by(& &1.mass, :desc)
-  end
+    survivors =
+      (exact_clones ++ type_iii_clones)
+      |> Enum.filter(&(length(&1.fragments) >= config.min_occurrences))
 
-  defp parse_file(file, config) do
-    with {:ok, source} <- File.read(file),
-         {:ok, ast} <- Pipeline.parse_with_timeout(source, file, config.parse_timeout) do
-      [{file, ast, source}]
-    else
-      _ -> []
+    case prepare_reports(survivors, config, file_ast_pairs) do
+      {:skipped, _} = skipped ->
+        skipped
+
+      {hydrated, asts} ->
+        hydrated
+        |> Enum.map(&Pipeline.attach_suggestion/1)
+        |> BehaviourSuggestion.analyze(asts)
+        |> Enum.sort_by(& &1.mass, :desc)
     end
   end
 
-  # Every file is fingerprinted once for Type-I (names and literals kept) and
-  # once for Type-II (variables normalized). Both passes share one prepared AST
-  # so suppression stripping and clause grouping run a single time.
-  #
-  # Fingerprinting runs in the calling process, not in tasks. Each fragment
-  # keeps its subtree of the file's AST, so nested fragments share memory;
-  # sending them back from a task copies every fragment's subtree separately
-  # and multiplies the memory (about 7x on an 1100-file project, several
-  # gigabytes under Credo). Failures are still caught per file by `guarded/2`.
-  defp fingerprint_pairs(pairs, config) do
-    type_i_config = fingerprint_config(config, literal_mode: :keep, normalize_variables: false)
+  defp prepare_reports(clones, config, loader) when is_function(loader, 1) do
+    FragmentLoader.hydrate(clones, config, loader)
+  end
 
-    type_ii_config =
-      fingerprint_config(config,
-        literal_mode: config.literal_mode,
-        normalize_variables: true
-      )
+  defp prepare_reports(clones, _config, pairs) do
+    needed = MapSet.new(for clone <- clones, fragment <- clone.fragments, do: fragment.file)
+    asts = pairs |> Enum.filter(&MapSet.member?(needed, elem(&1, 0))) |> ast_map()
+    {clones, asts}
+  end
 
-    pairs
-    |> Stream.map(
-      &guarded(fn pair -> fingerprint_pair(pair, type_i_config, type_ii_config) end, &1)
-    )
-    |> Enum.reduce({[], []}, fn
-      {:ok, {type_i, type_ii}}, {acc_i, acc_ii} ->
-        {type_i ++ acc_i, type_ii ++ acc_ii}
+  @doc false
+  def parse_file(file, config) do
+    with {:ok, source} <- File.read(file),
+         {:ok, ast} <- Pipeline.parse_with_timeout(source, file, config.parse_timeout) do
+      {:ok, ast, source}
+    else
+      _ -> :error
+    end
+  end
 
-      {:error, pair, reason}, acc ->
-        handle_failure(pair_file(pair), reason, config)
-        acc
+  defp fingerprint_pair(pair, first, second) do
+    guarded(fn ->
+      file = elem(pair, 0)
+      ast = elem(pair, 1)
+
+      source = pair_source(pair)
+
+      case Pipeline.prepare_ast(ast, source) do
+        :suppressed ->
+          {:ok, [], []}
+
+        {:ok, prepared} ->
+          {:ok, Pipeline.fingerprint_prepared(prepared, file, first),
+           Pipeline.fingerprint_prepared(prepared, file, second)}
+      end
     end)
   end
 
-  defp fingerprint_pair({file, ast}, type_i_config, type_ii_config) do
-    source = if File.regular?(file), do: File.read!(file), else: ""
-    fingerprint_pair({file, ast, source}, type_i_config, type_ii_config)
-  end
+  defp pair_source({_, _, text}), do: text
+  defp pair_source({file, _}), do: if(File.regular?(file), do: File.read!(file), else: "")
 
-  defp fingerprint_pair({file, ast, source}, type_i_config, type_ii_config) do
-    case Pipeline.prepare_ast(ast, source) do
-      :suppressed ->
-        {[], []}
-
-      {:ok, prepared} ->
-        {Pipeline.fingerprint_prepared(prepared, file, type_i_config),
-         Pipeline.fingerprint_prepared(prepared, file, type_ii_config)}
-    end
-  end
-
-  defp pair_file({file, _ast}), do: file
-  defp pair_file({file, _ast, _source}), do: file
-
-  # Per-file work runs in parallel tasks. Raises, throws and exits inside a
-  # task are caught at the file boundary and returned as `{:error, input,
-  # reason}` values, so one bad file is reported and handled by `on_error`
-  # instead of taking down the run (a plain crash would propagate through the
-  # task link and, under Credo, escape its `rescue`-only error handling). The
-  # catch also keeps the BEAM from logging a crash report that would dump the
-  # file's whole AST.
-  #
-  # The work is bounded CPU, so no wall-clock timeout applies: a per-task budget
-  # only ever produced spurious failures on saturated machines (e.g. under
-  # Credo's own parallel checks).
-  defp isolated_stream(enumerable, fun) do
-    enumerable
-    |> Task.async_stream(&guarded(fun, &1),
-      max_concurrency: System.schedulers_online(),
-      ordered: false,
-      timeout: :infinity
-    )
-    |> Stream.map(fn {:ok, result} -> result end)
-  end
-
-  defp guarded(fun, input) do
-    {:ok, fun.(input)}
+  defp guarded(fun) do
+    fun.()
+  rescue
+    exception -> {:error, {exception, __STACKTRACE__}}
   catch
-    kind, payload -> {:error, input, exit_reason(kind, payload, __STACKTRACE__)}
+    :throw, value -> {:error, {{:nocatch, value}, __STACKTRACE__}}
+    :exit, reason -> {:error, reason}
   end
 
-  # Shape caught failures like the exit reason the process would have died
-  # with, so `Exception.format_exit/1` renders every failure the same way.
-  defp exit_reason(:error, payload, stacktrace),
-    do: {Exception.normalize(:error, payload, stacktrace), stacktrace}
-
-  defp exit_reason(:throw, payload, stacktrace), do: {{:nocatch, payload}, stacktrace}
-  defp exit_reason(:exit, payload, _stacktrace), do: payload
-
-  defp handle_failure(file, reason, %Config{on_error: :raise}) do
+  defp handle_failure(%Config{on_error: :raise}, file, reason) do
     raise AnalysisError, file: file, reason: reason
   end
 
-  defp handle_failure(file, reason, %Config{on_error: :warn}) do
+  defp handle_failure(%Config{on_error: :warn}, file, reason) do
     IO.puts(:stderr, "warning: ExDNA skipped #{file}: " <> Exception.format_exit(reason))
-    []
   end
 
   defp ast_map(file_ast_pairs) do
@@ -241,11 +326,5 @@ defmodule ExDNA.Detection.Detector do
     clone.fragments
     |> Enum.map(&{&1.file, &1.line, &1.mass})
     |> Enum.sort()
-  end
-
-  defp fingerprint_config(config, overrides) do
-    config
-    |> Map.from_struct()
-    |> Map.merge(Map.new(overrides))
   end
 end
